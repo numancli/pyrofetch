@@ -25,7 +25,7 @@ It is a small 3D engine that draws with text. No image protocol, no pre-rendered
 You need Linux, [fastfetch](https://github.com/fastfetch-cli/fastfetch), Rust 1.82 or newer, a truecolor terminal and a [Nerd Font](https://www.nerdfonts.com) for the icons.
 
 ```sh
-git clone https://github.com/byte4day/pyrofetch.git
+git clone https://github.com/numancli/pyrofetch.git
 cd pyrofetch
 ./install.sh
 ```
@@ -33,7 +33,7 @@ cd pyrofetch
 Or with cargo alone:
 
 ```sh
-cargo install --git https://github.com/byte4day/pyrofetch
+cargo install --git https://github.com/numancli/pyrofetch
 ```
 
 For a short `ff` command, fish users can copy `shell/pyrofetch.fish` to `~/.config/fish/conf.d/`. In bash or zsh, add `alias ff=pyrofetch`.

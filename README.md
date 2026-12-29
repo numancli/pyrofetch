@@ -12,7 +12,7 @@
 
 # Pyrofetch
 
-An animated front end for [fastfetch](https://github.com/fastfetch-cli/fastfetch). Embers feed a forge, a 3D Arch logo rises out of molten metal, and the strike sends a shockwave across the terminal that burns your system info into place.
+An animated front end for [fastfetch](https://github.com/fastfetch-cli/fastfetch). Embers feed a forge, a 3D logo (Arch on Linux, Apple on macOS) rises out of molten metal, and the strike sends a shockwave across the terminal that burns your system info into place.
 
 It is a small 3D engine that draws with text. No image protocol, no pre-rendered frames, no Rust dependencies.
 
@@ -22,7 +22,7 @@ It is a small 3D engine that draws with text. No image protocol, no pre-rendered
 
 ## Install
 
-You need Linux, [fastfetch](https://github.com/fastfetch-cli/fastfetch), Rust 1.82 or newer, a truecolor terminal and a [Nerd Font](https://www.nerdfonts.com) for the icons.
+You need Linux or macOS, [fastfetch](https://github.com/fastfetch-cli/fastfetch), Rust 1.82 or newer and a [Nerd Font](https://www.nerdfonts.com) for the icons. A truecolor terminal looks best; the built-in Terminal on macOS 15 and older gets a 256-colour version automatically.
 
 ```sh
 git clone https://github.com/numancli/pyrofetch.git
@@ -36,7 +36,7 @@ Or with cargo alone:
 cargo install --git https://github.com/numancli/pyrofetch
 ```
 
-For a short `ff` command, fish users can copy `shell/pyrofetch.fish` to `~/.config/fish/conf.d/`. In bash or zsh, add `alias ff=pyrofetch`.
+For a short `ff` command, fish users can copy `shell/pyrofetch.fish` to `~/.config/fish/conf.d/`. In bash or zsh, add `alias pf=pyrofetch` (or any name you like).
 
 ## Use
 
@@ -62,6 +62,8 @@ Timing, resting angle, wave speed and gravity are constants at the top of [`src/
 | --- | --- |
 | `PYROFETCH_CONFIG=path` | Use another panel |
 | `PYROFETCH_BLOCKS=quad` | Use quadrant blocks if your terminal lacks sextants |
+| `PYROFETCH_LOGO=apple` | Forge the `arch` or `apple` logo instead of your system's |
+| `PYROFETCH_COLOR=256` | Use the 256-colour palette, or `truecolor` to force full colour |
 | `PYROFETCH_SIZE=110x32` | Pretend the terminal has this size |
 
 ## How it works
@@ -76,9 +78,10 @@ It adapts to the terminal too: narrow windows stack the logo above the panel, sh
 
 ## Limits
 
-- Linux only for now.
-- The Arch logo is the only logo.
-- Tested in Alacritty. Other truecolor terminals should work; if the logo shows missing characters, try `PYROFETCH_BLOCKS=quad`.
+- Linux and macOS only.
+- Arch and Apple are the only logos.
+- On macOS, live mode shows CPU load but no temperature.
+- Tested in Alacritty on Linux and Terminal on an Intel Mac. The Apple Silicon build is type-checked but has not been run. Other truecolor terminals should work; if the logo shows missing characters, try `PYROFETCH_BLOCKS=quad`.
 - Colours set by number (such as the `colors` module) use Pyrofetch's own palette, not your terminal theme.
 - Live mode used about a quarter of one core on an i5-8250U.
 
@@ -86,4 +89,4 @@ It adapts to the terminal too: narrow windows stack the logo above the panel, sh
 
 [MIT](LICENSE) © Numan Hayder
 
-Pyrofetch is an independent project, not affiliated with Arch Linux or fastfetch. The Arch Linux name and logo are trademarks of their owner. The GIFs above show made-up system details.
+Pyrofetch is an independent project, not affiliated with Arch Linux, Apple or fastfetch. The Arch Linux and Apple names and logos are trademarks of their owners. The GIFs above show made-up system details.

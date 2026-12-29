@@ -8,10 +8,16 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -D warnings
+      - run: cargo test --release --locked
         env:
           RUSTFLAGS: -D warnings
       - run: ./target/release/pyrofetch --version

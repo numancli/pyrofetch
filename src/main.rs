@@ -7,8 +7,8 @@
 //! that glows with braille dots, so no background is painted around the logo and a
 //! transparent terminal stays transparent.
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("Pyrofetch currently supports Linux only");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("Pyrofetch supports Linux and macOS only");
 
 use std::f32::consts::PI;
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 // ───────────────────────────── tunables ─────────────────────────────
@@ -33,14 +33,37 @@ const BAR_TOTAL: Rgb = [58, 63, 72]; // display.bar.color.total in panel.jsonc
 
 // ───────────────────────────── libc bits ─────────────────────────────
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Termios {
-    flags: [u32; 4], // iflag, oflag, cflag, lflag
-    line: u8,
-    cc: [u8; 32],
-    speed: [u32; 2],
+#[cfg(target_os = "linux")]
+mod sys {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Termios {
+        pub flags: [u32; 4], // iflag, oflag, cflag, lflag
+        line: u8,
+        cc: [u8; 32],
+        speed: [u32; 2],
+    }
+    pub type Nfds = u64;
+    pub const TIOCGWINSZ: u64 = 0x5413;
+    pub const ICANON: u32 = 0o2;
+    pub const ECHO: u32 = 0o10;
 }
+#[cfg(target_os = "macos")]
+mod sys {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Termios {
+        pub flags: [u64; 4], // iflag, oflag, cflag, lflag
+        cc: [u8; 20],
+        speed: [u64; 2],
+    }
+    pub type Nfds = u32;
+    pub const TIOCGWINSZ: u64 = 0x4008_7468;
+    pub const ICANON: u64 = 0x100;
+    pub const ECHO: u64 = 0x8;
+}
+use sys::{Nfds, Termios, ECHO, ICANON, TIOCGWINSZ};
+
 #[repr(C)]
 struct PollFd {
     fd: i32,
@@ -49,15 +72,11 @@ struct PollFd {
 }
 extern "C" {
     fn ioctl(fd: i32, req: u64, ...) -> i32;
-    fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32;
+    fn poll(fds: *mut PollFd, n: Nfds, timeout: i32) -> i32;
     fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, act: i32, t: *const Termios) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
 }
-const TIOCGWINSZ: u64 = 0x5413;
-const ICANON: u32 = 0o2;
-const ECHO: u32 = 0o10;
-
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: i32) {
     STOP.store(true, Ordering::Relaxed);
@@ -97,7 +116,8 @@ struct TermGuard {
 }
 impl TermGuard {
     fn new(alt: bool) -> Self {
-        let mut t = Termios { flags: [0; 4], line: 0, cc: [0; 32], speed: [0; 2] };
+        // plain integers, so all zeroes is a valid value
+        let mut t: Termios = unsafe { std::mem::zeroed() };
         let ok = unsafe { tcgetattr(0, &mut t) } == 0;
         if ok {
             let mut raw = t;
@@ -223,26 +243,61 @@ fn glow_rgb(h: f32) -> Rgb {
 const GRID: usize = 208;
 const SPAN: f32 = 26.0; // the field covers -13..13 on both axes
 
-struct Field(Vec<f32>);
+#[derive(Clone, Copy, PartialEq)]
+enum Logo {
+    Arch,
+    Apple,
+}
+
+impl Logo {
+    /// $PYROFETCH_LOGO, or the mark of the system this was built for.
+    fn pick() -> Logo {
+        match std::env::var("PYROFETCH_LOGO").as_deref() {
+            Ok("arch") => Logo::Arch,
+            Ok("apple") => Logo::Apple,
+            _ if cfg!(target_os = "macos") => Logo::Apple,
+            _ => Logo::Arch,
+        }
+    }
+}
+
+struct Field {
+    grid: Vec<f32>,
+    logo: Logo,
+}
 
 impl Field {
-    /// Signed distance to the Arch outline (negative inside), sampled on a grid.
-    fn build() -> Field {
-        let pts = arch_outline();
+    /// Signed distance to the logo outline (negative inside), sampled on a grid.
+    fn build(logo: Logo) -> Field {
+        let shapes = match logo {
+            Logo::Arch => vec![arch_outline()],
+            Logo::Apple => apple_outline(),
+        };
         let mut g = vec![0f32; GRID * GRID];
         std::thread::scope(|s| {
             for (band, rows) in g.chunks_mut(GRID * GRID / 4).enumerate() {
-                let pts = &pts;
+                let shapes = &shapes;
                 s.spawn(move || {
                     for (i, out) in rows.iter_mut().enumerate() {
                         let gy = band * (GRID / 4) + i / GRID;
                         let cell = |v: usize| v as f32 / (GRID - 1) as f32 * SPAN - SPAN / 2.0;
-                        *out = polygon_distance(pts, cell(i % GRID), cell(gy));
+                        let (x, y) = (cell(i % GRID), cell(gy));
+                        // the shapes do not overlap, so the nearest one decides
+                        *out = shapes.iter().map(|s| polygon_distance(s, x, y)).fold(f32::MAX, f32::min);
                     }
                 });
             }
         });
-        Field(g)
+        Field { grid: g, logo }
+    }
+    /// Half thickness of the solid at signed distance `d` from the outline.
+    fn thickness(&self, d: f32) -> f32 {
+        let rise = 0.62 * (-d).max(0.0);
+        0.75 + match self.logo {
+            Logo::Arch => rise,
+            // no narrow limbs to ridge: swell quickly, then level off like a cushion
+            Logo::Apple => 2.4 * (1.0 - (-rise / 2.4).exp()),
+        }
     }
     fn at(&self, x: f32, y: f32) -> f32 {
         let k = (GRID - 1) as f32 / SPAN;
@@ -251,7 +306,8 @@ impl Field {
         let (ix, iy) = (gx as usize, gy as usize);
         let (fx, fy) = (gx - ix as f32, gy - iy as f32);
         let p = iy * GRID + ix;
-        mix(mix(self.0[p], self.0[p + 1], fx), mix(self.0[p + GRID], self.0[p + GRID + 1], fx), fy)
+        let g = &self.grid;
+        mix(mix(g[p], g[p + 1], fx), mix(g[p + GRID], g[p + GRID + 1], fx), fy)
     }
 }
 
@@ -276,9 +332,39 @@ fn arch_outline() -> Vec<(f32, f32)> {
         [-6.09, -11.334, -6.582, -12.84, -8.67, -17.74],
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     ];
-    let (mut x, mut y) = START;
+    trace_cubics(START, &SEGS)
+}
+
+/// The Apple mark: body and leaf.
+fn apple_outline() -> Vec<Vec<(f32, f32)>> {
+    const BODY: [[f32; 6]; 12] = [
+        [-0.948, 0.0, -2.415, -1.078, -3.96, -1.04],
+        [-2.04, 0.027, -3.91, 1.183, -4.961, 3.014],
+        [-2.117, 3.675, -0.546, 9.103, 1.519, 12.09],
+        [1.013, 1.454, 2.208, 3.09, 3.792, 3.039],
+        [1.52, -0.065, 2.09, -0.987, 3.935, -0.987],
+        [1.831, 0.0, 2.35, 0.987, 3.96, 0.948],
+        [1.637, -0.026, 2.676, -1.48, 3.676, -2.948],
+        [1.156, -1.688, 1.636, -3.325, 1.662, -3.415],
+        [-0.039, -0.013, -3.182, -1.221, -3.22, -4.857],
+        [-0.026, -3.04, 2.48, -4.494, 2.597, -4.559],
+        [-1.429, -2.09, -3.623, -2.324, -4.39, -2.376],
+        [-2.0, -0.156, -3.675, 1.09, -4.61, 1.09],
+    ];
+    const LEAF: [[f32; 6]; 4] = [
+        [0.843, -1.012, 1.4, -2.427, 1.245, -3.83],
+        [-1.207, 0.052, -2.662, 0.805, -3.532, 1.818],
+        [-0.78, 0.896, -1.454, 2.338, -1.273, 3.714],
+        [1.338, 0.104, 2.715, -0.688, 3.559, -1.701],
+    ];
+    vec![trace_cubics((12.152, 6.896), &BODY), trace_cubics((15.53, 3.83), &LEAF)]
+}
+
+/// Flattens relative cubic segments on a 24x24 canvas into a polygon around the origin.
+fn trace_cubics(start: (f32, f32), segs: &[[f32; 6]]) -> Vec<(f32, f32)> {
+    let (mut x, mut y) = start;
     let mut pts = vec![];
-    for s in SEGS {
+    for s in segs {
         for i in 0..10 {
             let t = i as f32 / 10.0;
             let u = 1.0 - t;
@@ -374,7 +460,7 @@ impl<'a> Tracer<'a> {
     /// faces meet in a ridge along the middle of every limb.
     fn dist(&self, p: V3) -> f32 {
         let d = self.f.at(p[0], p[1]);
-        let h = 0.75 + 0.62 * (-d).max(0.0);
+        let h = self.f.thickness(d);
         let body = d.max((p[2].abs() - h) * 0.85);
         if self.p.front > 16.0 { body } else { body.max((p[1] - self.edge(p[0], p[2])) * 0.7) }
     }
@@ -523,7 +609,10 @@ fn fit_cell(px: &[Pixel], rows: usize) -> Cell {
 type Line = Vec<Cell>;
 
 /// The panel used until the user has one of their own.
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_PANEL: &str = include_str!("../panel.jsonc");
+#[cfg(target_os = "macos")]
+const DEFAULT_PANEL: &str = include_str!("../panel.macos.jsonc");
 
 /// $PYROFETCH_CONFIG, or ~/.config/pyrofetch/panel.jsonc, which is created on first run.
 fn config_path() -> PathBuf {
@@ -555,10 +644,16 @@ fn read_panel() -> Vec<Line> {
     // fastfetch reports its parent process as the shell unless it is a known wrapper
     // such as `time`. Borrow that name while it runs so your real shell is shown.
     // (Written through /proc because live mode calls this from a second thread.)
-    let id = std::process::id();
-    let comm = format!("/proc/{id}/task/{id}/comm");
+    #[cfg(target_os = "linux")]
+    let comm = format!("/proc/{0}/task/{0}/comm", std::process::id());
+    #[cfg(target_os = "linux")]
     let _ = std::fs::write(&comm, "time");
-    let out = fastfetch().stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let mut cmd = fastfetch();
+    // macOS has no /proc to do that with, but fastfetch can be told to look further up
+    #[cfg(target_os = "macos")]
+    cmd.env("FFTS_IGNORE_PARENT", "1");
+    let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output();
+    #[cfg(target_os = "linux")]
     let _ = std::fs::write(&comm, "pyrofetch");
     match out {
         Ok(o) => parse_ansi(&String::from_utf8_lossy(&o.stdout)),
@@ -1128,6 +1223,68 @@ impl Frame<'_> {
 
 // ───────────────────────────── terminal output ─────────────────────────────
 
+/// macOS Terminal before version 26 has neither truecolor nor sextants.
+fn basic_terminal() -> bool {
+    let var = |k| std::env::var(k).unwrap_or_default();
+    var("TERM_PROGRAM") == "Apple_Terminal" && !matches!(var("COLORTERM").as_str(), "truecolor" | "24bit")
+}
+
+/// True when colours have to be picked from the 256-colour palette.
+fn palette_only() -> bool {
+    static PALETTE: OnceLock<bool> = OnceLock::new();
+    *PALETTE.get_or_init(|| match std::env::var("PYROFETCH_COLOR").as_deref() {
+        Ok("256") => true,
+        Ok("truecolor") => false,
+        _ => basic_terminal(),
+    })
+}
+
+fn oklab(c: Rgb) -> V3 {
+    let [r, g, b] = c.map(|v| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// Closest entry of the 256-colour palette (6x6x6 cube and grey ramp) to the eye. A
+/// plain RGB distance turns crimson into pink, so this one compares in Oklab and
+/// minds a shift in hue more than one in brightness.
+fn nearest_256(c: Rgb) -> u8 {
+    static ENTRIES: OnceLock<Vec<V3>> = OnceLock::new();
+    let entries = ENTRIES.get_or_init(|| {
+        let level = |i: u8| if i == 0 { 0 } else { 55 + 40 * i };
+        let cube = (0..216u8).map(|i| [i / 36, i / 6 % 6, i % 6].map(level));
+        cube.chain((0..24u8).map(|i| [8 + 10 * i; 3])).map(oklab).collect()
+    });
+    let want = oklab(c);
+    let chroma = |c: V3| (c[1] * c[1] + c[2] * c[2]).sqrt();
+    let error = |e: V3| {
+        let (dl, da, db) = (e[0] - want[0], e[1] - want[1], e[2] - want[2]);
+        let dc = chroma(e) - chroma(want);
+        let hue = (da * da + db * db - dc * dc).max(0.0);
+        dl * dl + dc * dc + 6.0 * hue
+    };
+    let best = (0..entries.len()).min_by(|&a, &b| error(entries[a]).total_cmp(&error(entries[b])));
+    16 + best.unwrap_or(0) as u8
+}
+
+/// `layer` is 38 for the text colour and 48 for the background.
+fn push_colour(out: &mut String, layer: u8, c: Rgb) {
+    let _ = if palette_only() {
+        write!(out, "\x1b[{layer};5;{}m", nearest_256(c))
+    } else {
+        write!(out, "\x1b[{layer};2;{};{};{}m", c[0], c[1], c[2])
+    };
+}
+
 fn sgr(out: &mut String, c: &Cell, last: &mut Option<Cell>) {
     let same = |f: fn(&Cell) -> (Rgb, bool)| last.as_ref().is_some_and(|l| f(l) == f(c));
     let bg_same = last.as_ref().is_some_and(|l| l.bg == c.bg);
@@ -1135,11 +1292,11 @@ fn sgr(out: &mut String, c: &Cell, last: &mut Option<Cell>) {
         out.push_str(if c.bold { "\x1b[1m" } else { "\x1b[22m" });
     }
     if !same(|c| (c.fg, false)) {
-        let _ = write!(out, "\x1b[38;2;{};{};{}m", c.fg[0], c.fg[1], c.fg[2]);
+        push_colour(out, 38, c.fg);
     }
     if !bg_same {
         match c.bg {
-            Some(b) => drop(write!(out, "\x1b[48;2;{};{};{}m", b[0], b[1], b[2])),
+            Some(b) => push_colour(out, 48, b),
             None => out.push_str("\x1b[49m"),
         }
     }
@@ -1300,13 +1457,35 @@ fn plain() -> ! {
     std::process::exit(1);
 }
 
+/// CPU ticks since boot: (all, idle)
+#[cfg(target_os = "macos")]
+fn cpu_times() -> (u64, u64) {
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    // every call to mach_host_self takes another reference to the port, so ask once
+    static HOST: OnceLock<u32> = OnceLock::new();
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    let mut ticks = [0u32; 4]; // user, system, idle, nice
+    let mut count = ticks.len() as u32;
+    if unsafe { host_statistics(host, HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut count) } != 0 {
+        return (0, 0);
+    }
+    (ticks.iter().map(|&v| v as u64).sum(), ticks[2] as u64)
+}
+
+/// CPU ticks since boot: (all, idle)
+#[cfg(target_os = "linux")]
 fn cpu_times() -> (u64, u64) {
     let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let v: Vec<u64> = s.lines().next().unwrap_or("").split_whitespace().skip(1).take(8).filter_map(|x| x.parse().ok()).collect();
     (v.iter().sum(), v.get(3).unwrap_or(&0) + v.get(4).unwrap_or(&0))
 }
 
-/// Package temperature, found once by sensor name.
+/// Package temperature, found once by sensor name. macOS has no such files, so the
+/// load row simply leaves the temperature out there.
 fn temp_sensor() -> Option<PathBuf> {
     for d in std::fs::read_dir("/sys/class/hwmon").ok()?.flatten() {
         let name = std::fs::read_to_string(d.path().join("name")).unwrap_or_default();
@@ -1459,6 +1638,8 @@ Edit the panel in ~/.config/pyrofetch/panel.jsonc, a normal fastfetch config.
 
   PYROFETCH_CONFIG=path   use another panel
   PYROFETCH_BLOCKS=quad   use quadrant blocks if your terminal lacks sextants
+  PYROFETCH_LOGO=apple    logo to forge: arch or apple (default: your system's)
+  PYROFETCH_COLOR=256     use the 256-colour palette, or force truecolor
   PYROFETCH_SIZE=110x32   pretend the terminal has this size
 ";
 
@@ -1484,8 +1665,8 @@ fn main() {
     if facts.is_empty() {
         plain();
     }
-    let rows = if std::env::var("PYROFETCH_BLOCKS").is_ok_and(|v| v.starts_with("quad")) { 2 } else { 3 };
-    let field = Field::build();
+    let rows = if std::env::var("PYROFETCH_BLOCKS").map_or(basic_terminal(), |v| v.starts_with("quad")) { 2 } else { 3 };
+    let field = Field::build(Logo::pick());
 
     if mode == "live" && tty {
         return live(&field, facts, rows);
@@ -1533,5 +1714,32 @@ fn main() {
         if let Some(rest) = Duration::from_micros(16_666).checked_sub(start.elapsed()) {
             std::thread::sleep(rest);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_picks_the_nearest_entry() {
+        assert_eq!(nearest_256([0, 0, 0]), 16);
+        assert_eq!(nearest_256([255, 255, 255]), 231);
+        assert_eq!(nearest_256([255, 0, 0]), 196);
+        assert_eq!(nearest_256([58, 58, 58]), 237);
+        assert_eq!(nearest_256([95, 135, 175]), 67);
+        // the crimson of the logo and panel stays red instead of turning pink
+        assert_eq!(nearest_256([217, 43, 58]), 160);
+    }
+
+    #[test]
+    fn logos_are_solid_where_they_should_be() {
+        let arch = Field::build(Logo::Arch);
+        assert!(arch.at(0.0, 5.0) < 0.0 && arch.at(0.0, -10.0) > 0.0);
+        let apple = Field::build(Logo::Apple);
+        assert!(apple.at(0.0, -2.0) < 0.0, "body");
+        assert!(apple.at(2.5, 9.5) < 0.0, "leaf");
+        assert!(apple.at(8.5, 0.0) > 0.0, "bite");
+        assert!(apple.at(-10.5, 10.5) > 0.0, "corner");
     }
 }
